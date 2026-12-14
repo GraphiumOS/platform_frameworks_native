@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 #include "SensorService.h"
+#include <map>
+#include <mutex>
 
 #include <aidl/android/hardware/sensors/ISensors.h>
 #include <android-base/strings.h>
@@ -2198,6 +2200,24 @@ std::shared_ptr<SensorInterface> SensorService::getSensorInterfaceFromHandle(int
     return mSensors.getInterface(handle);
 }
 
+bool SensorService::isOtherSensorsOff() {
+    const nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+    if (now - mOtherSensorsOffCheckTime.load() > ms2ns(500)) {
+        mOtherSensorsOffCheckTime = now;
+        mOtherSensorsOff = property_get_bool("sys.graphium.other_sensors_off", false);
+    }
+    return mOtherSensorsOff;
+}
+
+bool SensorService::isBlockedBySensorsOff(uid_t uid, int sensorHandle) {
+    if (uid < AID_APP_START || !isOtherSensorsOff()) {
+        return false;
+    }
+    std::shared_ptr<SensorInterface> si = getSensorInterfaceFromHandle(sensorHandle);
+    return si != nullptr
+            && si->getSensor().getRequiredPermission() == "android.permission.OTHER_SENSORS";
+}
+
 int SensorService::getDeviceIdFromHandle(int handle) const {
     int deviceId = RuntimeSensor::DEFAULT_DEVICE_ID;
     mSensors.forEachEntry(
@@ -2221,6 +2241,36 @@ status_t SensorService::enable(const sp<SensorEventConnection>& connection,
     if (sensor == nullptr ||
         !canAccessSensor(sensor->getSensor(), "Tried enabling", opPackageName)) {
         return BAD_VALUE;
+    }
+
+    // GraphiumOS: record use of sensors that need the Sensors permission, for usage history and
+    // the privacy indicator in SystemUI. Keep in sync with AppOpsManager.OP_OTHER_SENSORS.
+    {
+        static constexpr int32_t kOpOtherSensors = 183;
+        const int32_t callingUid = IPCThreadState::self()->getCallingUid();
+        if (callingUid >= AID_APP_START
+                && sensor->getSensor().getRequiredPermission()
+                        == "android.permission.OTHER_SENSORS") {
+            // Apps re-enable their sensors very often (every screen on, every listener change).
+            // Noting each of those keeps the indicator on and wakes system_server every time, so
+            // note a given app and sensor at most once a minute.
+            static constexpr nsecs_t kNoteIntervalNs = 60LL * 1000 * 1000 * 1000;
+            static std::mutex sNoteLock;
+            static std::map<std::pair<int32_t, int>, nsecs_t> sLastNote;
+            const nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+            bool note = false;
+            {
+                std::lock_guard<std::mutex> lock(sNoteLock);
+                nsecs_t& last = sLastNote[{callingUid, handle}];
+                if (last == 0 || now - last >= kNoteIntervalNs) {
+                    last = now;
+                    note = true;
+                }
+            }
+            if (note) {
+                sAppOpsManager.noteOp(kOpOtherSensors, callingUid, opPackageName);
+            }
+        }
     }
 
     ConnectionSafeAutolock connLock = mConnectionHolder.lock(mLock);
@@ -2499,6 +2549,13 @@ bool SensorService::canAccessSensor(const Sensor& sensor, const char* operation,
     if (IPCThreadState::self()->getCallingUid() == AID_SYSTEM) {
         // Allow access if it is requested from system.
         canAccess = true;
+    } else if (IPCThreadState::self()->getCallingUid() >= AID_APP_START
+            && sensor.getRequiredPermission() == "android.permission.OTHER_SENSORS"
+            && isOtherSensorsOff()) {
+        // GraphiumOS: "Sensors off" toggle
+        ALOGD("%s %s a sensor (%s): sensors are off", String8(opPackageName).c_str(), operation,
+              sensor.getName().c_str());
+        return false;
     } else if (hasPermissionForSensor(sensor)) {
         // Ensure that the AppOp is allowed, or that there is no necessary app op
         // for the sensor

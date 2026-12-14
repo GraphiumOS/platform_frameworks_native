@@ -373,7 +373,8 @@ status_t SensorService::SensorEventConnection::sendEvents(
                 } else {
                     // Regular sensor event, just copy it to the scratch buffer after checking
                     // the AppOp.
-                    if (hasSensorAccess() && noteOpIfRequired(buffer[i])) {
+                    if (hasSensorAccess() && noteOpIfRequired(buffer[i])
+                            && !mService->isBlockedBySensorsOff(mUid, buffer[i].sensor)) {
                         scratch[count++] = buffer[i];
                     }
                 }

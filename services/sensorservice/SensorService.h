@@ -509,6 +509,14 @@ private:
     String8 getSensorStringType(int handle) const;
     bool isVirtualSensor(int handle) const;
     std::shared_ptr<SensorInterface> getSensorInterfaceFromHandle(int handle) const;
+
+    // GraphiumOS: "Sensors off" toggle. When on, apps can't use sensors that are protected by
+    // the OTHER_SENSORS permission. The state is mirrored by system_server from a global setting
+    // into a system property, which is re-read at most every 500 ms.
+    bool isOtherSensorsOff();
+    bool isBlockedBySensorsOff(uid_t uid, int sensorHandle);
+    std::atomic_bool mOtherSensorsOff{false};
+    std::atomic<nsecs_t> mOtherSensorsOffCheckTime{0};
     int getDeviceIdFromHandle(int handle) const;
     bool isWakeUpSensor(int type) const;
     void recordLastValueLocked(sensors_event_t const* buffer, size_t count);
