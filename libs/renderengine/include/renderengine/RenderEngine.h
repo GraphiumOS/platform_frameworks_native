@@ -178,9 +178,8 @@ public:
         Gaussian,
         Kawase,
         KawaseDualFilterV2,
-        KawaseDarkmoon,
 
-        ftl_last = KawaseDarkmoon
+        ftl_last = KawaseDualFilterV2
     };
 
     enum class DrawingOptions : uint32_t {
