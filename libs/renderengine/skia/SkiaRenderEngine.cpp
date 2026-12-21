@@ -379,7 +379,8 @@ SkiaRenderEngine::SkiaRenderEngine(Threaded threaded, PixelFormat pixelFormat,
         }
         case BlurAlgorithm::KawaseDarkmoon: {
             ALOGD("Background Blurs Enabled (Kawase Darkmoon algorithm)");
-            mBlurFilter = std::make_unique<KawaseDarkmoon>(mRuntimeEffectManager);
+            mBlurFilter = std::make_unique<KawaseDarkmoon>(mRuntimeEffectManager, mCapture,
+                                                           mTextureCleanupMgr);
             break;
         }
     }

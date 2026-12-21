@@ -1,5 +1,5 @@
 /*
- * Copyright 2026 KamiKaonashi
+ * Copyright 2025 The Android Open Source Project; shaders from Lunaris AOSP Kawase Darkmoon
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,74 +18,40 @@
 
 #include "KawaseDarkmoon.h"
 
-#include <algorithm>
-#include <cmath>
-
 #include <SkAlphaType.h>
 #include <SkBlendMode.h>
 #include <SkCanvas.h>
-#include <SkColorSpace.h>
 #include <SkColorType.h>
+#include <SkData.h>
+#include <SkImage.h>
 #include <SkImageInfo.h>
 #include <SkPaint.h>
+#include <SkRRect.h>
 #include <SkRect.h>
 #include <SkRuntimeEffect.h>
-#include <SkSamplingOptions.h>
 #include <SkShader.h>
 #include <SkSize.h>
 #include <SkString.h>
 #include <SkSurface.h>
 #include <SkTileMode.h>
+#include <common/ThreadStateCrashLogger.h>
 #include <common/trace.h>
+#include <include/gpu/GpuTypes.h>
+#include <include/gpu/ganesh/SkSurfaceGanesh.h>
 #include <log/log.h>
 
+#include <android-base/properties.h>
+#include <common/FlagManager.h>
 #include "RuntimeEffectManager.h"
+#include "renderengine/RenderEngine.h"
 
 namespace android {
 namespace renderengine {
 namespace skia {
 
-namespace {
-
-constexpr float kBlurSigmaScale = 0.57735f;
-
-constexpr float kDiagonalKernelCompensation = 0.93541435f;
-
-constexpr float kClampInset = 0.5001f;
-
-const SkSamplingOptions kLinearSampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
-
-int levelDimension(int fullResDimension, int level) {
-    const float scale = KawaseDarkmoon::kInverseInputScale * static_cast<float>(1 << level);
-    return std::max(1, static_cast<int>(static_cast<float>(fullResDimension) / scale));
-}
-
-SkISize levelSize(SkISize fullRes, int level) {
-    return SkISize::Make(levelDimension(fullRes.width(), level),
-                         levelDimension(fullRes.height(), level));
-}
-
-SkRect insetForClamp(const SkRect& rect) {
-    SkRect inset = rect.makeInset(kClampInset, kClampInset);
-    if (inset.width() < 0) {
-        inset.fLeft = inset.fRight = rect.centerX();
-    }
-    if (inset.height() < 0) {
-        inset.fTop = inset.fBottom = rect.centerY();
-    }
-    return inset;
-}
-
-bool isOversized(const sk_sp<SkSurface>& surface, SkISize content) {
-    return surface->width() > content.width() || surface->height() > content.height();
-}
-
-bool isCompatible(const SkImageInfo& a, const SkImageInfo& b) {
-    return a.colorType() == b.colorType() && a.alphaType() == b.alphaType() &&
-            SkColorSpace::Equals(a.colorSpace(), b.colorSpace());
-}
-
-} // namespace
+// Samples each vertex of a diamond using a total of 4 samples.
+// This shader is used for the initial 4x down-sampling pass, with the sampling offset
+// handpicked to minimize aliasing.
 
 const SkString kEffectSource_KawaseDarkmoon_QuarterResDownSampleBlurEffect(R"(
     uniform shader child;
@@ -105,6 +71,8 @@ const SkString kEffectSource_KawaseDarkmoon_QuarterResDownSampleBlurEffect(R"(
     }
 )");
 
+// Samples each vertex of a diamond plus the center pixel, using a total of 5 samples.
+// This shader is used for the 2x down-sampling passes after the initial pass.
 const SkString kEffectSource_KawaseDarkmoon_HalfResDownSampleBlurEffect(R"(
     uniform shader child;
 
@@ -123,6 +91,8 @@ const SkString kEffectSource_KawaseDarkmoon_HalfResDownSampleBlurEffect(R"(
     }
 )");
 
+// A shader to sample each vertex of a unit regular heptagon, plus the original fragment
+// coordinate, using a total of 8 samples.
 const SkString kEffectSource_KawaseDarkmoon_UpSampleBlurEffect(R"(
     uniform shader child;
     uniform float in_blurOffset;
@@ -140,7 +110,10 @@ const SkString kEffectSource_KawaseDarkmoon_UpSampleBlurEffect(R"(
     }
 )");
 
-KawaseDarkmoon::KawaseDarkmoon(RuntimeEffectManager& effectManager) : BlurFilter(effectManager) {
+KawaseDarkmoon::KawaseDarkmoon(RuntimeEffectManager& effectManager,
+                                               const SkiaCapture& capture,
+                                               AutoBackendTexture::CleanupManager& cleanupMgr)
+      : BlurFilter(effectManager), mTextureCleanupMgr(cleanupMgr), mCapture(capture) {
     mQuarterResDownSampleBlurEffect =
             effectManager.mKnownEffects[kKawaseDarkmoon_QuarterResDownSampleBlurEffect];
     mHalfResDownSampleBlurEffect =
@@ -148,191 +121,442 @@ KawaseDarkmoon::KawaseDarkmoon(RuntimeEffectManager& effectManager) : BlurFilter
     mUpSampleBlurEffect = effectManager.mKnownEffects[kKawaseDarkmoon_UpSampleBlurEffect];
 }
 
-sk_sp<SkShader> KawaseDarkmoon::makeBlurShader(const sk_sp<SkImage>& blurredImage,
-                                               const SkMatrix& blurMatrix,
-                                               const SkRect& blurRect) const {
-    SkIRect targetBlurRect;
-    blurRect.roundIn(&targetBlurRect);
-    const SkRect content = SkRect::Make(levelSize(targetBlurRect.size(), 0));
-    return SkShaders::CoordClamp(blurredImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
-                                                          kLinearSampling),
-                                 insetForClamp(content))
-            ->makeWithLocalMatrix(blurMatrix);
+void KawaseDarkmoon::blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
+                                      const sk_sp<SkImage>& readImage, const SkIRect& srcRect,
+                                      const bool inputEdgesNeedClamp, const float radius,
+                                      const float alpha, const sk_sp<SkRuntimeEffect>& blurEffect,
+                                      const char* label) const {
+    const float scale = static_cast<float>(destWidth) / static_cast<float>(srcRect.width());
+    SkMatrix blurMatrix = SkMatrix::Scale(scale, scale);
+    blurInto(drawSurface,
+             readImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                   SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone)),
+             srcRect, blurMatrix, inputEdgesNeedClamp, radius, alpha, blurEffect, label);
 }
 
-bool KawaseDarkmoon::ensureSurface(SurfaceCache& cache, int index, SkiaGpuContext* context,
-                                   const SkImageInfo& info, SkISize required,
-                                   SkISize preferred) const {
-    sk_sp<SkSurface>& surface = cache.surfaces[index];
-    if (surface) {
-        const SkImageInfo& current = surface->imageInfo();
-        const bool compatible = isCompatible(current, info);
-        if (compatible && current.width() >= required.width() &&
-            current.height() >= required.height()) {
-            return true;
+void KawaseDarkmoon::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
+                                      const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
+                                      const bool inputEdgesNeedClamp, const float radius,
+                                      const float alpha, const sk_sp<SkRuntimeEffect>& blurEffect,
+                                      const char* label) const {
+    // Using preallocated textures that may be larger than the current blur region could lead to
+    // bilinear filtering sampling beyond the desired bounds. This is prevented by insetting srcRect
+    // slightly more than 0.5 texel (with a tiny epsilon to avoid rounding ambiguity on some
+    // drivers. The epsilon of 0.0001 is lifted from Skia).
+    if (inputEdgesNeedClamp) {
+        constexpr float insetFactor = 0.5001f;
+        SkRect insetRect = SkRect::Make(srcRect).makeInset(insetFactor, insetFactor);
+        if (insetRect.width() < 0) {
+            const float centerX = insetRect.centerX();
+            insetRect.fLeft = centerX;
+            insetRect.fRight = centerX;
         }
-        if (compatible) {
-            preferred.fWidth = std::max(preferred.width(), current.width());
-            preferred.fHeight = std::max(preferred.height(), current.height());
+        if (insetRect.height() < 0) {
+            const float centerY = insetRect.centerY();
+            insetRect.fTop = centerY;
+            insetRect.fBottom = centerY;
         }
-        surface.reset();
+        input = SkShaders::CoordClamp(input, insetRect);
     }
-
-    surface = context->createRenderTarget(info.makeWH(preferred.width(), preferred.height()));
-    if (!surface) {
-        context->purgeUnlockedScratchResources();
-        surface = context->createRenderTarget(info.makeWH(preferred.width(), preferred.height()));
-        if (!surface && preferred != required) {
-            surface = context->createRenderTarget(info.makeWH(required.width(), required.height()));
-        }
-    }
-    return surface != nullptr;
-}
-
-void KawaseDarkmoon::blurInto(const sk_sp<SkSurface>& drawSurface, SkISize drawContent,
-                              sk_sp<SkShader> input, const SkRect* inputClampRect,
-                              const SkMatrix& inputToDest, float radius, float alpha,
-                              const sk_sp<SkRuntimeEffect>& blurEffect) const {
-    if (inputClampRect) {
-        input = SkShaders::CoordClamp(std::move(input), insetForClamp(*inputClampRect));
-    }
-    input = input->makeWithLocalMatrix(inputToDest);
+    input = input->makeWithLocalMatrix(srcRectToInputMatrix);
 
     SkPaint paint;
-    if (blurEffect == mUpSampleBlurEffect && radius == 0) {
-        paint.setShader(std::move(input));
-        paint.setAlphaf(alpha);
+    if (blurEffect == mUpSampleBlurEffect) {
+        if (radius == 0) {
+            paint.setShader(std::move(input));
+            paint.setAlphaf(alpha);
+        } else {
+            SkRuntimeShaderBuilder blurBuilder(blurEffect);
+            blurBuilder.child("child") = std::move(input);
+            if (blurEffect == mUpSampleBlurEffect) {
+                blurBuilder.uniform("in_crossFade") = alpha;
+                blurBuilder.uniform("in_weightedCrossFade") = alpha * 0.125f;
+                blurBuilder.uniform("in_blurOffset") = radius;
+            }
+            paint.setShader(blurBuilder.makeShader(nullptr));
+        }
     } else {
         SkRuntimeShaderBuilder blurBuilder(blurEffect);
         blurBuilder.child("child") = std::move(input);
-        if (blurEffect == mUpSampleBlurEffect) {
-            blurBuilder.uniform("in_blurOffset") = radius;
-            blurBuilder.uniform("in_crossFade") = alpha;
-            blurBuilder.uniform("in_weightedCrossFade") = alpha * 0.125f;
-        }
         paint.setShader(blurBuilder.makeShader(nullptr));
     }
     paint.setBlendMode(alpha == 1.0f ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
 
-    SkCanvas* canvas = drawSurface->getCanvas();
-    SkAutoCanvasRestore autoRestore(canvas, true);
-    if (isOversized(drawSurface, drawContent)) {
-        canvas->clipRect(SkRect::Make(drawContent));
+    SkiaCapture::OffscreenState captureState;
+    SkCanvas* canvas = mCapture.tryOffscreenCapture(drawSurface.get(), &captureState);
+    if (CC_UNLIKELY(mCapture.isCaptureRunning())) {
+        canvas->drawAnnotation(SkRect::MakeEmpty(), label, nullptr);
     }
+
     canvas->drawPaint(paint);
+
+    mCapture.endOffscreenCapture(&captureState);
 }
 
-sk_sp<SkImage> KawaseDarkmoon::generateTemporaryImage(SkiaGpuContext* context,
-                                                      const DisplaySettings& display,
-                                                      const uint32_t blurRadius,
-                                                      const sk_sp<SkImage> input,
-                                                      const SkRect& blurRect) const {
-    SFTRACE_CALL();
-    LOG_ALWAYS_FATAL_IF(context == nullptr, "%s: Needs GPU context", __func__);
-    LOG_ALWAYS_FATAL_IF(input == nullptr, "%s: Invalid input image", __func__);
-
-    if (blurRadius == 0) {
-        return input;
-    }
-
-    const float radius = blurRadius * kBlurSigmaScale;
-
-    const float filterDepth = std::min(kMaxSurfaces - 1.0f, radius * kInputScale / 2.5f);
-    const int filterPasses = std::min(kMaxSurfaces - 1, static_cast<int>(std::ceil(filterDepth)));
-
-    SkIRect targetBlurRect;
-    blurRect.roundIn(&targetBlurRect);
-    const SkISize fullRes = targetBlurRect.size();
-
-    const bool isProtected = context->supportsProtectedContent();
-    SurfaceCache transientCache;
-    SurfaceCache& cache = isProtected ? transientCache : mUnprotectedCache;
-    if (cache.context != context) {
-        cache.reset();
-        cache.context = context;
-    }
-
-    const SkISize displaySize =
-            SkISize::Make(display.physicalDisplay.width(), display.physicalDisplay.height());
-    const bool hintFromDisplay = !isProtected && !displaySize.isEmpty();
-
-    const SkImageInfo baseInfo = input->imageInfo();
-
-    SkISize contentSizes[kMaxSurfaces];
-    for (int i = 0; i <= filterPasses; i++) {
-        contentSizes[i] = levelSize(fullRes, i);
-        SkISize preferred = contentSizes[i];
-        if (hintFromDisplay) {
-            const SkISize displayLevel = levelSize(displaySize, i);
-            preferred.fWidth = std::max(preferred.width(), displayLevel.width());
-            preferred.fHeight = std::max(preferred.height(), displayLevel.height());
-        }
-        const bool allocated =
-                ensureSurface(cache, i, context, baseInfo, contentSizes[i], preferred);
-        LOG_ALWAYS_FATAL_IF(!allocated, "%s: Failed to create surface %d (%dx%d) for blurring!",
-                            __func__, i, contentSizes[i].width(), contentSizes[i].height());
-    }
-    const sk_sp<SkSurface>* surfaces = cache.surfaces;
+// Calculates the parameters for the multi-pass Kawase-like dual filtering blur.
+KawaseDarkmoon::FilterParams KawaseDarkmoon::calculateFilterParams(
+        uint32_t blurRadius) {
+    const float radius = blurRadius * 0.57735f;
+    const float filterDepth = std::min(kMaxDownscaleSurfaces - 1.0f, radius * kInputScale / 2.5f);
+    const int filterPasses =
+            std::min(kMaxDownscaleSurfaces - 1, static_cast<int>(ceil(filterDepth)));
 
     float sumSquaredR = 0;
     float sumSquaredStep = 0;
     for (int i = 0; i < filterPasses; i++) {
         const float alpha = std::min(1.0f, filterDepth - i);
-        sumSquaredR += powf(powf(2.0f, i - 1) * alpha * static_cast<float>(M_SQRT2), 2.0f);
+        sumSquaredR += powf(powf(2.0f, i - 1) * alpha * M_SQRT2, 2.0f);
         sumSquaredStep += powf(powf(2.0f, i) * alpha, 2.0f);
     }
-    const float step = kDiagonalKernelCompensation *
-            sqrtf(std::max(0.0f, powf(radius * kInputScale, 2.0f) - sumSquaredR) /
-                  (sumSquaredStep == 0 ? 1.0f : sumSquaredStep));
+    float step = sqrt(std::max(0.0f, powf(radius * kInputScale, 2) - sumSquaredR) /
+                      (sumSquaredStep == 0 ? 1.0f : sumSquaredStep));
 
-    // First pass: down-sample from the input at BlurFilter::kInputScale.
+    return {filterPasses, filterDepth, step};
+}
+
+sk_sp<SkImage> KawaseDarkmoon::generateTemporaryImage(
+        SkiaGpuContext* context, const DisplaySettings& display, const uint32_t blurRadius,
+        const sk_sp<SkImage> input, const SkRect& blurRect, LayerSwapChain* swapChain) const {
+    LOG_ALWAYS_FATAL_IF(input == nullptr,
+                        "%s: generateTemporaryImage called with null input image!", __func__);
+
+    const FilterParams params = calculateFilterParams(blurRadius);
+    const int filterPasses = params.passes;
+    const float filterDepth = params.depth;
+    const float step = params.step;
+
+    SFTRACE_INT("KawaseBlur_FilterPasses", filterPasses);
+    SFTRACE_INT("KawaseBlur_RequestedRadius", blurRadius);
+
+    // Ensure that no (partial) pixels outside the blurRect are included in the blur.
+    SkIRect targetBlurRect;
+    blurRect.roundIn(&targetBlurRect);
+
+    auto makeSurface = [&](float scale, const char* label) -> sk_sp<SkSurface> {
+        const int newW =
+                std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.width()) / scale));
+        const int newH =
+                std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.height()) / scale));
+        sk_sp<SkSurface> surface =
+                context->createRenderTarget(input->imageInfo().makeWH(newW, newH), label);
+        if (!surface) {
+            ALOGE("KDV2: Failed to create surface for blurring! (scale=%f, label=%s)", scale,
+                  label);
+        }
+        return surface;
+    };
+
+    auto makeImageInfo = [&](float scale) -> SkImageInfo {
+        const int newW =
+                std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.width()) / scale));
+        const int newH =
+                std::max(1, static_cast<int>(static_cast<float>(targetBlurRect.height()) / scale));
+        return input->imageInfo().makeWH(newW, newH);
+    };
+
+    const bool isProtected =
+            swapChain ? swapChain->mCurrentIsProtected : context->supportsProtectedContent();
+    const bool isGraphite = context->getBackend_onlyUseForCriticalWorkarounds() ==
+            RenderEngine::SkiaBackend::Graphite;
+
+    // Preallocate on Graphite (always) or Ganesh (protected context only)
+    bool usesPreallocatedTextures = swapChain != nullptr && (isGraphite || isProtected);
+
+    std::array<std::shared_ptr<AutoBackendTexture::LocalRef>, kMaxSurfaces> localTextures;
+    if (usesPreallocatedTextures) {
+        const auto& textures =
+                isProtected ? swapChain->mProtectedTextures : swapChain->mUnprotectedTextures;
+        if (textures[0] == nullptr) {
+            ALOGW("Preallocated textures are missing. Falling back to synchronous rendering.");
+            usesPreallocatedTextures = false;
+        } else {
+            if (!swapChain->mScratchModeOnly) {
+                for (int i = 0; i < kMaxSurfaces; i++) {
+                    localTextures[i] = textures[i];
+                }
+            } else {
+                // In scratch mode (secondary blurs during multi-blur), borrow the 4 idle surfaces
+                // without touching index 0 (primary blur's downscaled input) or index
+                // 4 + ((mIdx + 1) % 2) (primary blur's active readback lag buffer).
+                // Crucially, use the dead lag buffer (4 + mIdx) as localTextures[0] because it is
+                // scaled at 4x, matching the exact resolution needed for full-screen windows!
+                localTextures[0] = textures[4 + swapChain->mIdx];
+                localTextures[1] = textures[1];
+                localTextures[2] = textures[2];
+                localTextures[3] = textures[3];
+                localTextures[4] = nullptr;
+                localTextures[5] = nullptr;
+            }
+        }
+    }
+
+    // Pipeline (async off-critical-path rendering) only if the flag is enabled
+    // and not in scratch mode
+    const bool usesPipelinedRendering = usesPreallocatedTextures && !swapChain->mScratchModeOnly &&
+            !display.skipBlurTracking && supportsPipelining();
+    SFTRACE_INT("KawaseBlur_Pipelined", usesPipelinedRendering ? 1 : 0);
+
+    // Render into surfaces downscaled by 1x, 2x, 4x and 8x from the initial downscale.
+    sk_sp<SkSurface> surfaces[kMaxSurfaces];
+    SkImageInfo imageInfos[kMaxSurfaces];
+    const int requiredSurfaces =
+            usesPreallocatedTextures ? (usesPipelinedRendering ? 6 : 4) : (filterPasses + 1);
+
+    if (!usesPreallocatedTextures) {
+        for (int i = 0; i < kMaxSurfaces; i++) {
+            surfaces[i] = filterPasses >= i
+                    ? makeSurface(kScales[i], "DualKawaseV2_NonPreallocBlurStep")
+                    : nullptr;
+            imageInfos[i] = surfaces[i] != nullptr ? surfaces[i]->imageInfo() : SkImageInfo();
+        }
+    } else {
+        for (int i = 0; i < kMaxSurfaces; i++) {
+            if (i < requiredSurfaces) {
+                LOG_ALWAYS_FATAL_IF(!localTextures[i],
+                                    "KDV2: Required preallocated texture at index %d is null!", i);
+                surfaces[i] = localTextures[i]->getOrCreateSurface(display.outputDataspace);
+            } else {
+                surfaces[i] = nullptr;
+            }
+            imageInfos[i] = makeImageInfo(kScales[i]);
+        }
+    }
+
+    for (int i = 0; i < requiredSurfaces; i++) {
+        LOG_ALWAYS_FATAL_IF(!surfaces[i],
+                            "KDV2: Failed to create or retrieve required surface at index %d for "
+                            "blurring!",
+                            i);
+    }
+
+    // Start by downscaling and doing the first blur pass
     {
-        // Skia's local matrix maps shader space -> destination, hence translate-then-scale.
+        // For sampling Skia's API expects the inverse of what logically seems appropriate. In this
+        // case one may expect Translate(blurRect.fLeft, blurRect.fTop) * Scale(kInverseInputScale)
+        // but instead we must do the inverse.
         SkMatrix blurMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
         blurMatrix.postScale(kInputScale, kInputScale);
-        const SkRect inputClamp = SkRect::Make(targetBlurRect);
-        blurInto(surfaces[0], contentSizes[0],
-                 input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, kLinearSampling),
-                 &inputClamp, blurMatrix,
-                 0, // unused: the down-sample effect hardcodes its offsets
-                 1.0f, mQuarterResDownSampleBlurEffect);
+        const auto sourceShader =
+                input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                  SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
+        blurInto(surfaces[0], std::move(sourceShader), targetBlurRect, blurMatrix,
+                 usesPreallocatedTextures,
+                 0, // unused blur radius. The blur effect hardcodes the radius.
+                 1.0f, mQuarterResDownSampleBlurEffect, "QuarterResDownsample");
     }
 
-    // Remaining 2x down-samples.
+    // Relocate tracking variables across async barriers. If we are not running asynchronously,
+    // execute synchronously to save memory/latency.
+    if (!usesPipelinedRendering) {
+        executeCascadeBlur(surfaces, imageInfos, filterPasses, filterDepth, step,
+                           usesPreallocatedTextures);
+        return surfaces[0]->makeTemporaryImage();
+    }
+
+    // Update configuration state variables to be consumed by the async swap chains.
+    {
+        auto& chain = *swapChain;
+        chain.mFilterPasses = filterPasses;
+        chain.mFilterDepth = filterDepth;
+        chain.mStep = step;
+        chain.mCurrentIsProtected = isProtected;
+        chain.mCurrentOutputDataspace = display.outputDataspace;
+        for (int k = 0; k < kMaxSurfaces; ++k) {
+            chain.mCurrentImageInfos[k] = imageInfos[k];
+        }
+        chain.mNeedsPropagation = true;
+    }
+
+    // Prime both trailing lag textures on the first frame to avoid rendering empty black blurs.
+    auto& chain = *swapChain;
+    if (!chain.mInitialChainAcquired) {
+        executeCascadeBlur(surfaces, imageInfos, filterPasses, filterDepth, step,
+                           usesPreallocatedTextures);
+
+        // Prime both double-buffered trailing lag textures with the first frame's blur.
+        blurInto(surfaces[4], imageInfos[0].width(), surfaces[0]->makeTemporaryImage(),
+                 imageInfos[0].bounds(), true, 0, 1.0f, mUpSampleBlurEffect, "UpsamplePriming1");
+        blurInto(surfaces[5], imageInfos[0].width(), surfaces[0]->makeTemporaryImage(),
+                 imageInfos[0].bounds(), true, 0, 1.0f, mUpSampleBlurEffect, "UpsamplePriming2");
+
+        chain.mInitialChainAcquired = true;
+        chain.mNeedsPropagation = false; // Avoid duplicate work on swap chains this round
+        const uint8_t safeLagId = (chain.mIdx + 1) % 2;
+        return surfaces[4 + safeLagId] ? surfaces[4 + safeLagId]->makeTemporaryImage()
+                                       : surfaces[0]->makeTemporaryImage();
+    }
+
+    // Return the safe alternating read-back frame slot to bypass the current
+    // frame's composition wait.
+    uint8_t safeLagId = (chain.mIdx + 1) % 2;
+    sk_sp<SkImage> readyTex = surfaces[4 + safeLagId]
+            ? surfaces[4 + safeLagId]->makeTemporaryImage()
+            : surfaces[0]->makeTemporaryImage();
+
+    return readyTex;
+}
+
+void KawaseDarkmoon::firstFrame(LayerSwapChain* swapChain) {
+    if (!swapChain) return;
+    swapChain->mInitialChainAcquired = false;
+}
+
+bool KawaseDarkmoon::swapChains(LayerSwapChain* swapChain) {
+    if (!swapChain) return false;
+    auto& chain = *swapChain;
+    if (!chain.mNeedsPropagation) return false;
+
+    sk_sp<SkSurface> cascadeNodes[kMaxSurfaces];
+    const auto& texBlocks =
+            chain.mCurrentIsProtected ? chain.mProtectedTextures : chain.mUnprotectedTextures;
+    for (int i = 0; i < kMaxSurfaces; i++) {
+        if (texBlocks[i]) {
+            cascadeNodes[i] = texBlocks[i]->getOrCreateSurface(chain.mCurrentOutputDataspace);
+        }
+    }
+
+    if (!cascadeNodes[0]) return false;
+
+    uint8_t writeId = 4 + chain.mIdx;
+
+    // Perform the full cascade blur execution asynchronously, completely outside
+    // of the critical path.
+    for (int i = 0; i < chain.mFilterPasses; i++) {
+        if (!cascadeNodes[i] || !cascadeNodes[i + 1]) break;
+        blurInto(cascadeNodes[i + 1], chain.mCurrentImageInfos[i + 1].width(),
+                 cascadeNodes[i]->makeTemporaryImage(), chain.mCurrentImageInfos[i].bounds(), true,
+                 0, 1.0f, mHalfResDownSampleBlurEffect, "HalfResDownsampleAsync");
+    }
+
+    // If filterPasses == 0 (e.g., during fade-out animations to radius 0), neither loop executes.
+    // Ensure the trailing lag buffer is updated with the current frame's unblurred input instead of
+    // freezing.
+    if (chain.mFilterPasses == 0) {
+        if (cascadeNodes[writeId] && cascadeNodes[0]) {
+            blurInto(cascadeNodes[writeId], chain.mCurrentImageInfos[0].width(),
+                     cascadeNodes[0]->makeTemporaryImage(), chain.mCurrentImageInfos[0].bounds(),
+                     true, 0, 1.0f, mUpSampleBlurEffect, "ZeroPassLagPrimeAsync");
+        }
+    }
+
+    for (int i = chain.mFilterPasses - 1; i >= 0; i--) {
+        if (!cascadeNodes[i] || !cascadeNodes[i + 1]) break;
+
+        // Redirect the final upsample step directly to the target trailing lag buffer slot to
+        // save an extra GPU copy pass.
+        sk_sp<SkSurface> targetSurface = (i == 0) ? cascadeNodes[writeId] : cascadeNodes[i];
+        LOG_ALWAYS_FATAL_IF(!targetSurface,
+                            "KDV2: Target surface for upsample is null (writeId=%u, idx=%u)!",
+                            writeId, chain.mIdx);
+
+        const float alpha = std::min(1.0f, chain.mFilterDepth - i);
+
+        // When redirecting the final upsample pass (i == 0) to the trailing lag buffer (writeId),
+        // if alpha < 1.0f, blurInto selects SkBlendMode::kSrcOver. Because writeId contains stale
+        // blur data from 2 frames ago, blending over it without clearing causes progressive
+        // ghosting. To prevent this, prime writeId with the current frame's unblurred input
+        // (cascadeNodes[0]) first!
+        if (i == 0 && alpha < 1.0f && cascadeNodes[0]) {
+            blurInto(targetSurface, chain.mCurrentImageInfos[0].width(),
+                     cascadeNodes[0]->makeTemporaryImage(), chain.mCurrentImageInfos[0].bounds(),
+                     true, 0, 1.0f, mUpSampleBlurEffect, "UpsampleLagPrimeAsync");
+        }
+
+        blurInto(targetSurface, chain.mCurrentImageInfos[i].width(),
+                 cascadeNodes[i + 1]->makeTemporaryImage(),
+                 chain.mCurrentImageInfos[i + 1].bounds(), true, chain.mStep, alpha,
+                 mUpSampleBlurEffect, "UpsampleAsync");
+    }
+
+    chain.mIdx = (chain.mIdx + 1) % 2;
+    chain.mNeedsPropagation = false;
+    return true;
+}
+
+bool KawaseDarkmoon::areBuffersPreallocated(const SkiaGpuContext* context,
+                                                    ui::Size displaySize,
+                                                    LayerSwapChain* chain) const {
+    if (chain == nullptr) return false;
+    const bool isProtected = context->supportsProtectedContent();
+
+    // Lie about buffers be preallocated if on the unprotected context in GaneshGL, so that callers
+    // don't need to be aware of this nuance of not being supported.
+    if (!isProtected &&
+        context->getBackend_onlyUseForCriticalWorkarounds() == RenderEngine::SkiaBackend::Ganesh) {
+        return true;
+    }
+
+    const auto& preallocatedTextures =
+            isProtected ? chain->mProtectedTextures : chain->mUnprotectedTextures;
+    if (preallocatedTextures[0] == nullptr) {
+        return false;
+    }
+
+    const ui::Size preallocatedDisplaySize =
+            isProtected ? chain->mProtectedDisplaySize : chain->mUnprotectedDisplaySize;
+    return displaySize.width <= preallocatedDisplaySize.width &&
+            displaySize.height <= preallocatedDisplaySize.height;
+}
+
+std::vector<std::shared_ptr<AutoBackendTexture::LocalRef>> KawaseDarkmoon::allocateBuffers(
+        SkiaGpuContext* context, ui::Size size, bool isProtected) {
+    std::vector<std::shared_ptr<AutoBackendTexture::LocalRef>> textures;
+    if (!isProtected &&
+        context->getBackend_onlyUseForCriticalWorkarounds() == RenderEngine::SkiaBackend::Ganesh) {
+        return textures;
+    }
+
+    const uint64_t usageFlags = isProtected ? kProtectedUsageFlags : kUnprotectedUsageFlags;
+    const int32_t side = std::max(size.width, size.height);
+
+    const PixelFormat format = PIXEL_FORMAT_RGBA_8888;
+
+    textures.reserve(kMaxSurfaces);
+    size_t totalBytes = 0;
+    for (int i = 0; i < kMaxSurfaces; i++) {
+        const int newW = std::max(1, static_cast<int>(static_cast<float>(side) / kScales[i]));
+        const int newH = std::max(1, static_cast<int>(static_cast<float>(side) / kScales[i]));
+
+        sp<GraphicBuffer> buffer = sp<GraphicBuffer>::make(newW, newH, format, 1, usageFlags,
+                                                           "KawaseDarkmoon");
+        if (buffer == nullptr || buffer->initCheck() != OK) {
+            ALOGE("Failed to allocate GraphicBuffer for blur pass %d!", i);
+            return {};
+        }
+        std::unique_ptr<SkiaBackendTexture> backendTexture =
+                context->makeBackendTexture(buffer->toAHardwareBuffer(), true);
+        if (backendTexture == nullptr) {
+            ALOGE("Failed to create backend texture for blur pass %d!", i);
+            return {};
+        }
+        auto localRef = std::make_shared<AutoBackendTexture::LocalRef>(std::move(backendTexture),
+                                                                       mTextureCleanupMgr);
+        textures.push_back(std::move(localRef));
+        totalBytes += newW * newH * bytesPerPixel(format);
+    }
+    ALOGD("Lazily (re)allocated %zu bytes of %s memory for intermediate blur surfaces (%dx%d "
+          "display)",
+          totalBytes, isProtected ? "protected" : "unprotected", size.width, size.height);
+    return textures;
+}
+
+void KawaseDarkmoon::executeCascadeBlur(sk_sp<SkSurface> surfaces[],
+                                                const SkImageInfo imageInfos[],
+                                                const int filterPasses, const float filterDepth,
+                                                const float step,
+                                                const bool usesPreallocatedTextures) const {
     for (int i = 0; i < filterPasses; i++) {
-        const SkISize src = contentSizes[i];
-        const SkISize dst = contentSizes[i + 1];
-        const SkMatrix toDest = SkMatrix::Scale(static_cast<float>(dst.width()) / src.width(),
-                                                static_cast<float>(dst.height()) / src.height());
-        const SkRect srcClamp = SkRect::Make(src);
-        const bool clampSrc = isOversized(surfaces[i], src);
-        blurInto(surfaces[i + 1], dst,
-                 surfaces[i]->makeTemporaryImage()->makeShader(SkTileMode::kClamp,
-                                                               SkTileMode::kClamp, kLinearSampling),
-                 clampSrc ? &srcClamp : nullptr, toDest,
-                 0, // unused: the down-sample effect hardcodes its offsets
-                 1.0f, mHalfResDownSampleBlurEffect);
+        if (!surfaces[i + 1]) break;
+        blurInto(surfaces[i + 1], imageInfos[i + 1].width(), surfaces[i]->makeTemporaryImage(),
+                 imageInfos[i].bounds(), usesPreallocatedTextures, 0, 1.0f,
+                 mHalfResDownSampleBlurEffect, "HalfResDownsample");
     }
-
-    // Blur + up-sample back to the initial down-sampled resolution.
     for (int i = filterPasses - 1; i >= 0; i--) {
-        const SkISize src = contentSizes[i + 1];
-        const SkISize dst = contentSizes[i];
-        const SkMatrix toDest = SkMatrix::Scale(static_cast<float>(dst.width()) / src.width(),
-                                                static_cast<float>(dst.height()) / src.height());
-        const SkRect srcClamp = SkRect::Make(src);
-        const bool clampSrc = isOversized(surfaces[i + 1], src);
-        blurInto(surfaces[i], dst,
-                 surfaces[i + 1]->makeTemporaryImage()->makeShader(SkTileMode::kClamp,
-                                                                   SkTileMode::kClamp,
-                                                                   kLinearSampling),
-                 clampSrc ? &srcClamp : nullptr, toDest, step, std::min(1.0f, filterDepth - i),
-                 mUpSampleBlurEffect);
+        if (!surfaces[i] || !surfaces[i + 1]) break;
+        blurInto(surfaces[i], imageInfos[i].width(), surfaces[i + 1]->makeTemporaryImage(),
+                 imageInfos[i + 1].bounds(), usesPreallocatedTextures, step,
+                 std::min(1.0f, filterDepth - i), mUpSampleBlurEffect, "Upsample");
     }
-
-    // The result is at kInputScale relative to blurRect and anchored at the surface's origin,
-    // which is what BlurFilter::drawBlurRegion() expects (it maps with a fixed inverse scale).
-    return surfaces[0]->makeTemporaryImage();
 }
 
 } // namespace skia
